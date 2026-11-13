@@ -38,7 +38,7 @@ Create the app database and run its migrations on first use (see the app README)
 Existing Timescale databases are not copied or converted.
 
 `bin/start postgres` and the full `bin/start` retain the existing Timescale image
-and `postgres_data` volume. Only one database variant can run on port 5434:
+and host-backed PostgreSQL directory described below. Only one database variant can run on port 5434:
 
 ```bash
 bin/stop postgres         # only if the full database is already running
@@ -309,3 +309,38 @@ The authenticated registry runs at https://satis.survos.com on the existing fsn1
 host. See `~/sites/satis/README.md` for tagged publication, private-package
 migration, credentials, and isolated Composer verification. A local on-demand
 registry remains available for publisher development.
+
+## PostgreSQL storage outside the VM
+
+The shared `postgres` service stores its cluster in `${HOME}/postgres-data` on
+**your host**, not in a Podman named volume. It uses the host disk's available
+space; increasing database size does not require resizing the VM. No developer
+username is embedded in this configuration. Port 5434 and application URLs stay
+the same.
+
+Create the directory before starting a fresh installation:
+
+```sh
+mkdir -p "${POSTGRES_DATA_DIR:-$HOME/postgres-data}"
+bin/start postgres
+```
+
+Set `POSTGRES_DATA_DIR=/absolute/path/to/postgres-data` in your shell or this
+checkout's ignored `.env` to choose another location. On macOS it must be shared
+with the Podman VM (home directories are shared by default). Use a local disk,
+not a cloud-synced folder. Keep backups independently of this live directory.
+
+Podman's `keep-id:uid=1000,gid=1000` maps whichever developer starts the container
+to this image's postgres account. It does not require the developer's host UID
+to be 1000. For Docker Engine, set `POSTGRES_USERNS_MODE=host` and prepare the
+directory with ownership writable by the image's UID/GID 1000; Docker does not
+support Podman's keep-id syntax.
+
+**Existing installations:** do not start against an empty host directory and
+assume your old databases were migrated. Stop PostgreSQL cleanly, copy the entire
+old `/home/postgres/pgdata` directory, preserve permissions, verify the copied
+files, then recreate only the `postgres` service with the new mount. Keep the old
+named volume until the database identity, database list, and application reads
+and writes have been verified. Never run two servers against the same directory.
+The `postgres_data` volume declaration is retained for rollback; it is no longer
+mounted by the service.

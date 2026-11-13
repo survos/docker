@@ -75,8 +75,11 @@ services:
             POSTGRES_PASSWORD: docker
         ports:
             - "5434:5432"
+        # Keep database growth on the host filesystem, outside the VM disk.
+        # Podman maps the invoking developer to the image's postgres UID/GID.
+        userns_mode: "${POSTGRES_USERNS_MODE:-keep-id:uid=1000,gid=1000}"
         volumes:
-            - postgres_data:/home/postgres/pgdata
+            - ${POSTGRES_DATA_DIR:-${HOME}/postgres-data}:/home/postgres/pgdata
         healthcheck:
             # `interval` is the STEADY-STATE cadence, `start_interval` the one used
             # only while the container is inside `start_period`. Splitting them is the
