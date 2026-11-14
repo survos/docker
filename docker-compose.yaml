@@ -228,19 +228,6 @@ services:
             timeout: 5s
             retries: 5
 
-    # OCR -- the Mistral-compatible rusto-server (PP-OCRv6 tiny + small), built from
-    # ~/sites/ocr-api, the same Dockerfile Dokku deploys as mistral-rusto.survos.com.
-    # ssai's .env.local points RUSTO_OCR_URL here for bulk stone OCR, which must not
-    # run against the hosted one. Localhost only and no OCR_API_KEY, so a client's
-    # bearer key is ignored. Rebuild after changing ocr-api: docker compose build ocr
-    ocr:
-        build: ../ocr-api
-        image: mistral-rusto:local
-        container_name: survos_ocr
-        restart: unless-stopped
-        ports:
-            - "127.0.0.1:8895:8895"
-
     # Grist -- spreadsheet/database hybrid, under evaluation as a home for small
     # shared datasets (see README). Two images exist: gristlabs/grist-oss is the
     # pure Apache-2.0 build, gristlabs/grist is the same core plus the optional
