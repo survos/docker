@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Local OCR: rusto-server (PP-OCRv6 tiny + small) on 127.0.0.1:8895, run natively.
+#
+#   bin/ocr start     start it unless it already answers /health (bin/start does this)
+#   bin/ocr stop      stop the one bin/ocr started (bin/stop does this)
+#   bin/ocr status
+#
+# Not a container on purpose: building rusto-server inside the podman VM pinned the VM
+# and starved Postgres for every local site. The binary comes from a native build of
+# rusto-rs (cargo build --release -p rusto-server in ~/sites/rusto-rs); override the
+# paths with OCR_BIN and OCR_MODELS_DIR. ssai's .env.local points RUSTO_OCR_URL here;
+# https://mistral-rusto.survos.com is production only.
+set -euo pipefail
+
+OCR_BIN=${OCR_BIN:-$HOME/sites/rusto-rs/target/release/rusto-server}
+OCR_MODELS_DIR=${OCR_MODELS_DIR:-$HOME/Documents/Codex/2026-10-24/task-evaluate-and-integrate-rusto-pure/work/models}
+url=http://127.0.0.1:8895
+state=${XDG_STATE_HOME:-$HOME/.local/state}/survos-ocr
+mkdir -p "$state"
+pidfile=$state/rusto-server.pid
+log=$state/rusto-server.log
+
+up() { curl -fsS --max-time 2 "$url/health" >/dev/null 2>&1; }
+
+case "${1:-status}" in
+    start)
+        if up; then echo "OCR already running at $url"; exit 0; fi
+        if [ ! -x "$OCR_BIN" ] || [ ! -d "$OCR_MODELS_DIR/tiny" ]; then
+            echo "OCR not started: need $OCR_BIN and models in $OCR_MODELS_DIR" >&2
+            exit 0   # not fatal for bin/start
+        fi
+        OCR_MODELS_DIR=$OCR_MODELS_DIR OCR_LISTEN=127.0.0.1:8895 OCR_POOL_SIZE=1 \
+            OCR_DEFAULT_MODEL=tiny OCR_AUTOROTATE=true nohup "$OCR_BIN" >>"$log" 2>&1 &
+        echo $! >"$pidfile"
+        for _ in $(seq 1 20); do up && { echo "OCR running at $url (log: $log)"; exit 0; }; sleep 0.5; done
+        echo "OCR did not answer /health; see $log" >&2; exit 1 ;;
+    stop)
+        if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+            kill "$(cat "$pidfile")"; rm -f "$pidfile"; echo "OCR stopped"
+        elif up; then
+            echo "OCR at $url was not started by bin/ocr; leaving it alone"
+        else
+            rm -f "$pidfile"; echo "OCR not running"
+        fi ;;
+    status)
+        if up; then echo "OCR running at $url"; else echo "OCR not running"; fi ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) echo "usage: bin/ocr start|stop|status" >&2; exit 2 ;;
+esac

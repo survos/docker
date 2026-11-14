@@ -2,7 +2,7 @@
 # Stop the shared dev services. The counterpart to bin/start.
 #
 #   bin/stop                  every service in this stack, ondemand ones included
-#   bin/stop kibana grist     just the named services
+#   bin/stop kibana grist     just the named services (ocr: the native OCR server)
 #
 # Stop, not down: containers and volumes stay, so the next bin/start is instant
 # and no data is touched. Containers from other projects (yente, buildkit) are
@@ -14,6 +14,17 @@ cd "$(dirname "$0")/.."
 case "${1:-}" in
     -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
+
+# The native OCR server (bin/ocr) stops with everything, or by name.
+services=()
+for service in "$@"; do
+    [ "$service" = ocr ] || services+=("$service")
+done
+if [ $# -eq 0 ] || [ ${#services[@]} -ne $# ]; then
+    "$(dirname "$0")/ocr" stop
+    [ $# -gt 0 ] && [ ${#services[@]} -eq 0 ] && exit 0
+fi
+set -- ${services[@]+"${services[@]}"}
 
 # Same DOCKER_HOST fix as bin/start (non-interactive shells don't read .zshrc),
 # but never start the VM just to stop things in it.

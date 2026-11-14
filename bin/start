@@ -14,18 +14,28 @@
 # AMQP connection error, `bin/start rabbitmq`.
 #
 # Grist is in neither; use grist.survos.com, or `bin/start grist`.
+#
+# OCR (rusto-server on 127.0.0.1:8895) runs natively, outside podman: `bin/start ocr`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CORE=(postgres-lite elasticsearch redis)
 
+# OCR is a native process, not a container (see bin/ocr): started with everything, or by name.
+want_ocr=0
 case "${1:-}" in
     "")    # every unprofiled service, plus the ondemand ones worth having locally
-           services=($(docker compose config --services | grep -vx postgres-lite) elasticsearch) ;;
+           services=($(docker compose config --services | grep -vx postgres-lite) elasticsearch)
+           want_ocr=1 ;;
     core)  services=("${CORE[@]}") ;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *)     services=("$@") ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *)     services=()
+           for service in "$@"; do
+               if [ "$service" = ocr ]; then want_ocr=1; else services+=("$service"); fi
+           done ;;
 esac
+[ "$want_ocr" = 1 ] && "$(dirname "$0")/ocr" start
+[ ${#services[@]} -eq 0 ] && exit 0
 # On the Mac the daemon lives in the podman VM, which doesn't start at boot.
 # `podman machine start` prints a page of rootful/helper/DOCKER_HOST advice that
 # doesn't apply here (DOCKER_HOST is set just below), so only its errors show.
