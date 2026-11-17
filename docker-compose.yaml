@@ -106,9 +106,11 @@ services:
     #
     # Create a database and its user with bin/create-db.sh <name>.
     mariadb:
+        # Start explicitly when needed; excluded from default startup.
+        profiles: ["ondemand"]
         image: mariadb:11.4
         container_name: survos_mariadb
-        restart: unless-stopped
+        restart: "no"
         environment:
             MARIADB_ROOT_PASSWORD: "${MARIADB_ROOT_PASSWORD:-docker}"
         command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
@@ -188,9 +190,11 @@ services:
             - ${DOCKER_DATA_ROOT:?Set DOCKER_DATA_ROOT}/mercure_config:/config
 
     mailer:
+        # Start explicitly when needed; excluded from default startup.
+        profiles: ["ondemand"]
         image: axllent/mailpit
         container_name: survos_mailer
-        restart: unless-stopped
+        restart: "no"
         ports:
             - "1025:1025"
             - "8025:8025"
