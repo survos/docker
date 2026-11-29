@@ -95,6 +95,34 @@ services:
             timeout: 3s
             retries: 5
 
+    # PostgreSQL 19 on the standard port. Runs alongside the Timescale 18 server
+    # on 5434 while apps move their DATABASE_URL to 5432; then `postgres` retires.
+    # Same credentials: postgresql://postgres:docker@127.0.0.1:5432/<db>
+    postgres19:
+        build: ./postgres19
+        image: survos/postgres:19
+        container_name: survos_postgres19
+        restart: unless-stopped
+        environment:
+            POSTGRES_USER: postgres
+            POSTGRES_PASSWORD: docker
+            POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
+        ports:
+            - "5432:5432"
+        # A host directory on the Mac disk, outside the Podman VM disk. The
+        # official image keeps the cluster in /var/lib/postgresql/19/docker,
+        # and runs as postgres uid/gid 999.
+        userns_mode: "${POSTGRES19_USERNS_MODE:-keep-id:uid=999,gid=999}"
+        volumes:
+            - ${POSTGRES19_DATA_DIR:-${HOME}/postgres19-data}:/var/lib/postgresql
+        healthcheck:
+            test: ["CMD-SHELL", "pg_isready -U postgres"]
+            interval: 30s
+            start_interval: 2s
+            start_period: 30s
+            timeout: 3s
+            retries: 5
+
     # One MariaDB for every local WordPress site: survos, ff, kpa, pgsc (and Omeka S,
     # which wants MySQL too). Per-site databases and users, not per-site servers.
     #

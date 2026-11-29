@@ -84,7 +84,8 @@ re-applies the php-fpm complain-mode override that the package resets on every b
 
 | Service | Port | Credentials |
 |---------|------|-------------|
-| Postgres / Postgres lite (choose one) | 5434 | `postgres` / `docker` |
+| Postgres 19 (`postgres19`) | 5432 | `postgres` / `docker` |
+| Postgres 18 Timescale / Postgres lite (choose one, retiring) | 5434 | `postgres` / `docker` |
 | Postgres (messenger) | 5435 | `messenger` / `messenger` |
 | Redis | 6379 | — |
 | Mercure | 3000 | — |
@@ -92,6 +93,29 @@ re-applies the php-fpm complain-mode override that the package resets on every b
 | RabbitMQ (AMQP) | 5672 | `guest` / `guest` |
 | RabbitMQ (management UI) | 15672 | `guest` / `guest`, http://localhost:15672 |
 | Grist | 8484 | no auth, http://localhost:8484 |
+
+## Postgres 19 (port 5432)
+
+`postgres19` is plain PostgreSQL 19 with the extensions we actually use, all from
+PGDG packages: pg_textsearch (BM25), pgvector and PostGIS. See
+[postgres19/Dockerfile](postgres19/Dockerfile). It replaces the Timescale image,
+which we used only for BM25 and vectors; no database had a hypertable.
+
+Data lives in `~/postgres19-data` on the Mac disk, outside the Podman VM
+(override with `POSTGRES19_DATA_DIR`).
+
+The 18 server on 5434 keeps running while apps move. Copy a database across,
+then change the app's port and server version:
+
+```bash
+bin/pg19-copy packages          # read-only on 18; verifies row counts on 19
+```
+
+```
+DATABASE_URL=postgresql://postgres:docker@127.0.0.1:5432/packages?serverVersion=19&charset=utf8
+```
+
+Databases that are never copied are dropped with the 18 server when it retires.
 
 ## Grist
 
