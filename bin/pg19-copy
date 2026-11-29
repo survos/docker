@@ -4,6 +4,8 @@
 #   bin/pg19-copy packages            copy one database
 #   bin/pg19-copy rsun zm ink         copy several
 #   bin/pg19-copy --replace packages  drop the 19 copy first and copy again
+#   bin/pg19-copy --skip-data=processed_messages mediary_fresh
+#                                     copy that table's structure but not its rows
 #
 # The 18 database is only read, never changed. Moving to 19 is how a database
 # survives: anything not copied goes when the 18 server is retired.
@@ -17,7 +19,17 @@
 set -euo pipefail
 
 replace=0
-if [ "${1:-}" = --replace ]; then replace=1; shift; fi
+skip_data=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --replace) replace=1; shift ;;
+        --skip-data=*) t="${1#--skip-data=}"; [[ "$t" =~ ^[A-Za-z0-9_]+$ ]] || { echo "bad table name: $t" >&2; exit 1; }
+                       skip_data+=("$t"); shift ;;
+        *) break ;;
+    esac
+done
+exclude_data=""
+for t in "${skip_data[@]+"${skip_data[@]}"}"; do exclude_data+=" --exclude-table-data=public.$t"; done
 [ $# -gt 0 ] || { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 
 NEW=survos_postgres19
@@ -42,8 +54,8 @@ for db in "$@"; do
     new createdb -U postgres "$db"
     # pg_dump 19 -> pg_restore 19, streamed; no dump file on disk.
     new sh -c "pg_dump -h '$SRC_HOST' -p '$SRC_PORT' -U postgres -Fc \
-            --exclude-extension=timescaledb --exclude-extension=timescaledb_toolkit '$db' \
-        | pg_restore -U postgres -d '$db' --no-owner --exit-on-error"
+            --exclude-extension=timescaledb --exclude-extension=timescaledb_toolkit$exclude_data '$db' \
+        | pg_restore -U postgres -d '$db' --no-owner --no-privileges --exit-on-error"
     new psql -U postgres -d "$db" -qc "analyze"
 
     # Row counts must match table for table.
@@ -54,6 +66,10 @@ for db in "$@"; do
                order by 1"
     old_counts=$(new psql -h "$SRC_HOST" -p "$SRC_PORT" -U postgres -d "$db" -AtF' ' -c "$count_sql")
     new_counts=$(new psql -U postgres -d "$db" -AtF' ' -c "$count_sql")
+    for t in "${skip_data[@]+"${skip_data[@]}"}"; do   # skipped tables are expected to be empty on 19
+        old_counts=$(sed -E "s/^(public\.$t) [0-9]+$/\1 0/" <<< "$old_counts")
+        echo "   $t: structure only, rows not copied"
+    done
     if [ "$old_counts" = "$new_counts" ]; then
         echo "   $(wc -l <<< "$new_counts" | tr -d ' ') tables, row counts match"
     else
