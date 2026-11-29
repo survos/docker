@@ -21,7 +21,11 @@ RUN apt-get update \
         postgresql-19-pg-textsearch \
         postgresql-19-pgvector \
         postgresql-19-postgis-3 \
+        pgbackrest \
+        ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+
+# pgBackRest (production backups; unused in dev unless a config is mounted at /etc/pgbackrest/pgbackrest.conf).
 
 # pg_textsearch must be preloaded; pgvector and PostGIS do not need it.
 CMD ["postgres", "-c", "shared_preload_libraries=pg_textsearch"]
