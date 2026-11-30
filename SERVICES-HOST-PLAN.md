@@ -50,6 +50,19 @@ Status: **decided 2026-11-29** — start on this CAX41 at its current cost and u
     compose command line, not in `postgresql.conf`; recovery aborts otherwise.
   - Keep the cipher passphrase somewhere outside both servers (password manager). The 18 config says its other
     copy is on dokku-ash, which may no longer exist.
+- **App databases moved to 19** (2026-11-29) with `/root/pg19-move-app.sh <app>` on fsn1, run as
+  `ssh -A -o ControlPath=none fsn1-root ...`. It stops the app, dumps from 18, restores on 19, compares row
+  counts per table, keeps the old URL as `DATABASE_URL_PG18`, then starts the app; any failure rolls back.
+  All row counts matched and every site answered the same before and after.
+  - vt 86 s · ff 103 s · ink 118 s · mastheads 96 s · pgsc 76 s · searchbench 80 s · ssai 228 s
+  - packages (bundles2) 163 s · zm 142 s · bill 161 s · pressia 130 s · rsun 255 s · harvest (musdig) ~70 s
+  - claims (2026-11-30, 5.6 GB, idle since 2026-11-17): copied live with `/root/pg19-copy-claims.sh`
+    (150 s, row counts match), then `/root/pg19-switch-claims.sh <app>` repointed `CLAIMS_DATABASE_URL`
+    in harvest, zm and mediary and zm's `MEDIARY_RO_DATABASE_URL`; old values kept as `<KEY>_PG18`.
+    Run it detached (`setsid nohup`): a foreground ssh hung after harvest's restart. Most rows are
+    free-to-regenerate `@import` claims; the store itself is being rethought separately.
+  - Still on 18: mediary and lingua (deferred), fotostory (pg.survos.com), and the 13 apps with their
+    own `dokku postgres` service, which the script refuses.
 
 **Goal.** Split production into two machines in fsn1:
 
