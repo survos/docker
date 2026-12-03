@@ -83,8 +83,11 @@ Status: **decided 2026-11-29** — start on this CAX41 at its current cost and u
         heroku-php with `ext-pdo_duckdb` from survos/heroku-php-extensions (PHP 8.5.13).
     - The old services still run (about 350 MB together) and still hold the data: stop them after a quiet
       period, destroy later. ink-db was already unlinked (left over from ink's move).
-  - Still on 18: mediary and lingua (deferred), fotostory (pg.survos.com). mattermost stays on its own
-    PG16 service (third-party; PG19 is not on its supported list).
+  - mediary (9.0 GB) and lingua (2.3 GB) are on 19 too (moved by another session; checked 2026-12-03).
+    lingua's unused `messenger` DBAL connection (`MESSENGER_DATABASE_URL`) still names the retired
+    pg18 host 178.156.199.185, which no longer answers; no transport uses it.
+  - Still on 18: fotostory (pg.survos.com). mattermost stays on its own PG16 service (third-party; PG19 is
+    not on its supported list).
 
 **Goal.** Split production into two machines in fsn1:
 
