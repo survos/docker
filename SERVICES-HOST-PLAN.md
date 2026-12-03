@@ -61,8 +61,30 @@ Status: **decided 2026-11-29** — start on this CAX41 at its current cost and u
     in harvest, zm and mediary and zm's `MEDIARY_RO_DATABASE_URL`; old values kept as `<KEY>_PG18`.
     Run it detached (`setsid nohup`): a foreground ssh hung after harvest's restart. Most rows are
     free-to-regenerate `@import` claims; the store itself is being rethought separately.
-  - Still on 18: mediary and lingua (deferred), fotostory (pg.survos.com), and the 13 apps with their
-    own `dokku postgres` service, which the script refuses.
+  - Per-app `dokku postgres` services (2026-12-03) with `/root/pg19-move-svc.sh <app> [service]`: stop,
+    dump/restore/compare per linked service, `dokku --no-restart postgres:unlink`, set the same keys to 19
+    (old values as `<KEY>_PG18`), start. Keys are matched by `host:port/db`, so a `postgresql://` URL counts.
+    `NO_START=1` stops after the config switch (for an app that needs a fresh deploy anyway).
+    - bard · bookworm · cue (cue_db + cue_ost_db) · ddys · foundation · no-agenda · priceit · rph · rutado
+      · showcase · memorialatlas (stonestory_db) · tree-demo — all row counts matched.
+    - Gotchas hit on the way:
+      - `ps:start` on a stopped app re-runs the release (predeploy + image commit), so it exposes problems
+        unrelated to the database. foundation failed once on a containerd "lease does not exist" error while
+        another build ran; run moves one at a time with nothing else building.
+      - no-agenda had a storage mount at `/app/var/ai-batch` (added 2026-10-04, after its last deploy). The
+        empty mountpoint is created root-owned and committed into the image, and herokuish's release `chown`
+        then fails ("Operation not permitted"). Removed that mount; the data is still at
+        `/app/var/storage/ai-batch` through the main storage mount. To mount it again, ship `var/ai-batch/`
+        in the repo first.
+      - `postgres:link` refuses while any config value contains the service URL, `*_PG18` included, so a
+        rollback must unset those keys before re-linking. bookworm and no-agenda were left unlinked once by
+        that.
+      - bookworm was already down before the move: its image had been pruned. It was redeployed on
+        heroku-php with `ext-pdo_duckdb` from survos/heroku-php-extensions (PHP 8.5.13).
+    - The old services still run (about 350 MB together) and still hold the data: stop them after a quiet
+      period, destroy later. ink-db was already unlinked (left over from ink's move).
+  - Still on 18: mediary and lingua (deferred), fotostory (pg.survos.com). mattermost stays on its own
+    PG16 service (third-party; PG19 is not on its supported list).
 
 **Goal.** Split production into two machines in fsn1:
 
