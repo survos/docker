@@ -17,6 +17,9 @@ import hashlib, json, os, re, subprocess, sys
 os.environ.setdefault("BAO_ADDR", "https://fsn1-services.taile4ee61.ts.net:8200")
 os.environ.setdefault("BAO_CACERT", os.path.expanduser("~/.config/openbao/ca.crt"))
 WRITE = "--write" in sys.argv
+opt = lambda k: next((a.split("=", 1)[1] for a in sys.argv if a.startswith(f"--{k}=")), "")
+EXCLUDE = re.compile(opt("exclude")) if opt("exclude") else None          # names left out entirely
+KEEP_LOCAL = set(filter(None, opt("keep-local").split(",")))              # local keeps its own value
 PRIVATE = "--private" in sys.argv
 REL = os.path.relpath(os.getcwd(), os.path.expanduser("~"))
 APP = REL.replace("/", "-") if PRIVATE else os.path.basename(os.getcwd())
@@ -50,7 +53,7 @@ def family(name):
 
 
 def is_secret(name, value):
-    if name in SKIP or not value or LOCAL_INFRA.search(value):
+    if name in SKIP or not value or LOCAL_INFRA.search(value) or (EXCLUDE and EXCLUDE.search(name)):
         return False
     if PER_ENV.search(name):
         return bool(URL_WITH_CREDS.search(value))
@@ -105,7 +108,7 @@ for n in names:
     for env, val in (("local", lv), ("prod", pv)):
         if not val or not is_secret(n, val):
             continue
-        ref = val if env == "prod" or not pv or PER_ENV.search(n) or not is_secret(n, pv) else pv   # prod wins for keys
+        ref = val if env == "prod" or not pv or PER_ENV.search(n) or n in KEEP_LOCAL or not is_secret(n, pv) else pv   # prod wins for keys
         hv = h(ref)
         if hv in in_kv:
             target = in_kv[hv]
@@ -113,15 +116,16 @@ for n in names:
             fam, fld = family(n)
             if hv in others:                                   # same value in another app: shared
                 target = f"shared/{fam}#{fld}"
-            elif pv and (ref == pv) and (not lv or h(lv) == h(pv) or not PER_ENV.search(n)):
+            elif pv and (ref == pv) and n not in KEEP_LOCAL and (not lv or h(lv) == h(pv) or not PER_ENV.search(n)):
                 target = f"apps/{APP}/core#{n.lower()}"        # one value for both environments
             else:
                 target = f"apps/{APP}/{env}#{n.lower()}"
             new[target] = ref
             in_kv[hv] = target
         plan[env][n] = target
-    note = "" if lh == ph or "-" in (lh, ph) else "  (local differs; using prod)"
-    print(f"  {n:30} {lh:10} {ph:10} -> {plan['local'].get(n) or plan['prod'].get(n)}{note}")
+    note = "" if lh == ph or "-" in (lh, ph) else ("  (local keeps its own)" if n in KEEP_LOCAL else "  (local differs; using prod)")
+    tl, tp = plan["local"].get(n), plan["prod"].get(n)
+    print(f"  {n:30} {lh:10} {ph:10} -> {tl if tl == tp or not tp else (tp if not tl else tl + '  |prod: ' + tp)}{note}")
 print(f"  new entries for OpenBao: {', '.join(sorted(new)) or 'none'}")
 
 if WRITE:
@@ -129,8 +133,19 @@ if WRITE:
     for target, v in new.items():
         p, f = target.split("#")
         by_path.setdefault(p, {})[f] = v
+    # Never change a value that's already stored: a different value under an existing
+    # path#field means two apps disagree, which is a decision for a human, not this tool.
+    current = {}
+    for p in by_path:
+        got = run(["bao", "kv", "get", "-mount=kv", "-format=json", p])
+        current[p] = json.loads(got.stdout)["data"]["data"] if got.returncode == 0 else {}
+    clashes = [f"{p}#{f}" for p, fields in by_path.items() for f, v in fields.items()
+               if f in current[p] and str(current[p][f]) != v]
+    if clashes:
+        sys.exit("refusing to overwrite existing values that differ (decide which is right first): "
+                 + ", ".join(clashes) + "\nnothing was written")
     for p, fields in by_path.items():
-        existing = json.loads(run(["bao", "kv", "get", "-mount=kv", "-format=json", p]).stdout or '{"data":{"data":{}}}')["data"]["data"] if run(["bao", "kv", "get", "-mount=kv", p]).returncode == 0 else {}
+        existing = dict(current[p])
         existing.update(fields)
         r = run(["bao", "kv", "put", "-mount=kv", p, "-"], input=json.dumps(existing))
         if r.returncode:
