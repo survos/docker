@@ -199,3 +199,99 @@ for the component to leave experimental status before using it on anything impor
   file in every project (see `survos-infra` notes); that breaks per-app overrides.
 - **Apps reading OpenBao at boot or per request** (a custom `EnvVarLoader`). It's
   neater, but a sealed OpenBao would take every site down.
+
+## Progress
+
+**2026-12-04 — phase 1 started**
+- `~/.ssh/config` has `Host fsn1-services` (root@178.105.254.210).
+- `/opt/openbao` on fsn1-services: `compose.yaml` (container `survos_openbao`,
+  `quay.io/openbao/openbao:2.7.3` pinned by digest, arm64, `network_mode: host`,
+  `restart: unless-stopped`) and `config/bao.hcl` (Raft at `/srv/openbao/data`, node
+  `fsn1-services`, listeners on `127.0.0.1:8200` and `100.124.73.0:8200` only).
+- **TLS is a private CA, not `tailscale cert`:** the tailnet has HTTPS certificates
+  turned off (`CertDomains` is null). CA and server cert are in `/opt/openbao/tls`
+  (`ca.key` root-only); the server cert covers the tailnet name, `localhost`,
+  `100.124.73.0` and `127.0.0.1`, and **expires 2029-03-08**. The Mac trusts it via
+  `~/.config/openbao/ca.crt`:
+  `export BAO_ADDR=https://fsn1-services.taile4ee61.ts.net:8200 BAO_CACERT=~/.config/openbao/ca.crt`
+- Verified from the Mac: tailnet TLS verifies and `/v1/sys/health` answers
+  (uninitialized, sealed); the public IP refuses connections on 8200.
+- **After any restart of the container or host, OpenBao comes up sealed** and needs
+  3 unseal keys. Apps don't notice (nothing reads it at runtime).
+- First init's keys were printed into an agent transcript (command run in the chat
+  box), so the data was wiped and Tac re-initialized in an outside terminal.
+  Rule: **init, unseal and login only in a real terminal**, never through an agent.
+- Initialized (5 shares, threshold 3) and unsealed.
+- **Audit devices are config-only in OpenBao 2.x** (`bao audit enable` returns 400).
+  `bao.hcl` declares `audit "file" "file"` → `/openbao/logs/audit.log`
+  (`/srv/openbao/logs` on the host); applied with `docker kill -s HUP survos_openbao`,
+  which reloads without sealing.
+- `compose.yaml` runs plain `server`: the image entrypoint already adds
+  `-config=/openbao/config` (the explicit flag loaded the file twice). Takes effect at
+  the next restart.
+- `kv/` (KV v2) enabled. `admin` policy (`path "*"`, all capabilities incl. sudo; copy
+  in `/opt/openbao/policies/admin.hcl`), `userpass` auth, user `tac` with `admin`.
+  Tokens last 32 days (768h), renewable.
+- **Root token revoked** (11:25 UTC). Only Tac's userpass token exists. A new root
+  token needs `bao operator generate-root` with 3 unseal keys, in an outside terminal.
+- Interactive OpenBao work runs in a shell inside the container:
+  `ssh -t fsn1-services docker exec -it survos_openbao sh`, using `bao login -no-print`
+  so no token is ever printed.
+- **Backups (2026-12-04):** `/opt/openbao/backup.sh`, root cron `0 2 * * *` (after the
+  01:30 pgBackRest run), log `/var/log/openbao-backup.log`. It renews its own token,
+  takes a Raft snapshot, verifies the snapshot's `SHA256SUMS`, uploads with a pinned
+  `rclone/rclone:1.71` container to `s3:survos-pgbackrest/openbao/` (reusing pgBackRest's
+  object-storage credentials, passed via a 600 env file), keeps 14 days locally in
+  `/srv/openbao-backups` and 60 days remotely.
+  - Token: `snapshot` policy (`sys/storage/raft/snapshot` read, renew/lookup self;
+    copy in `/opt/openbao/policies/snapshot.hcl`), orphan, periodic 768h, in
+    `/opt/openbao/backup/token` (root 600). Created by Tac straight into a file; never
+    displayed. If the job doesn't run for 32 days the token expires: make a new one.
+  - **If OpenBao is sealed, the backup fails** (logged). Check the log after a reboot.
+- **Restore check:** `/opt/openbao/restore-test.sh` downloads the newest remote
+  snapshot, verifies it, restores into a throwaway container with no network, and
+  expects "initialized, sealed with the production keys". Passed 2026-12-04. Run
+  `--full` quarterly **in a real terminal**: it also asks for 3 unseal keys and Tac's
+  password and lists the mounts.
+- **Mac CLI:** `brew install openbao` (2.7.3, same as the server; the Homebrew service
+  is not started). `~/.zshrc` exports `BAO_ADDR` and `BAO_CACERT`, so `bao status` works
+  over the tailnet with TLS verified. Log in with
+  `bao login -no-print -method=userpass username=tac`; the token is kept in
+  `~/.vault-token` for 32 days.
+- **Phase 1 done.** Next: phase 2 (import).
+
+**2026-12-04, afternoon — reset and one-shot bootstrap**
+- Unseal keys from the second init were lost (scrolled away), so OpenBao was wiped
+  and set up again with `bin/bao-bootstrap` (this repo). It writes the 5 keys to
+  `~/openbao-keys.txt` (600, opened in TextEdit, deleted after "saved"), unseals with
+  keys held in memory, enables `kv/`, loads both policies from
+  `/opt/openbao/policies`, creates the `tac` userpass login, installs the backup token,
+  and revokes root. It prints no secrets, so an agent can watch it run.
+- **OpenBao 2.6+ has no unauthenticated generate-root.** The CLI uses the
+  authenticated `/sys/generate-root-token`. The legacy `/sys/generate-root/*` is
+  off by default (`disable_unauthed_generate_root_endpoints`, default true since
+  2.5.3) and that option belongs **inside a `listener` block**, not at the top
+  level. So with no valid token there's no easy way back in: keep the `tac` password
+  and the unseal keys safe. `bin/bao-bootstrap-admin` only works on a listener
+  that allows the legacy endpoints.
+- State at 12:14 UTC: unsealed; tokens `userpass-tac` (admin) and `snapshot-cron`
+  only; `kv/` mounted; backup 12:13 verified and uploaded; older backups deleted.
+- Next: store the first secrets; then static auto-unseal.
+- **First secrets stored (12:20 UTC):** `kv/shared/openai` and `kv/shared/mistral`
+  (field `api_key`), copied from production harvest's Dokku config without printing.
+  Hashes match production and local harvest. Custom metadata records `source` and
+  `env_names`. Production ssai has its own OpenAI key (not in `shared/`).
+- The `admin` policy lacks the `patch` capability, so `bao kv metadata patch` and
+  `bao kv patch` fail with 403; use `put` until it's added.
+- **Bookworm pilot (12:20 UTC), local side done.** OpenBao now also has
+  `kv/shared/cerebras` and `kv/apps/bookworm/prod` (`app_secret`, `database_url`), all
+  hash-checked against their sources. The manifest is **`.openbao.yaml` at the repo
+  root** (not `config/secrets.yaml`, which is too close to Symfony's own
+  `config/secrets/` vault), with `local` and `prod` sets.
+  `bin/secrets-pull [set]` (this repo) rewrites one marked block in `.env.local`,
+  removes other definitions of those names, backs up the old file to
+  `~/.cache/openbao-pull/` (600, outside any repo), checks that every value parses back
+  exactly and that unmanaged vars are untouched, and prints names only. On bookworm,
+  Symfony's effective env (12 vars) was identical before and after, and a second run
+  left the file unchanged.
+- Next: `bin/secrets-push <dokku-app>` for the `prod` set (bookworm first), then more apps.

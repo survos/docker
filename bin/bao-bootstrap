@@ -1,0 +1,108 @@
+#!/bin/zsh
+# One-shot setup of an EMPTY OpenBao on fsn1-services, safe to run in a terminal an
+# agent can read: no key, token or password is ever printed.
+#
+#   bin/bao-bootstrap
+#
+# 1. init (5 keys, threshold 3); the keys go to ~/openbao-keys.txt (mode 600), opened
+#    in TextEdit for you to copy into your password manager, then the file is deleted
+# 2. unseal with keys held in memory
+# 3. kv-v2 at kv/, policies admin + snapshot (from /opt/openbao/policies on the server)
+# 4. userpass login for tac (password at a hidden prompt, tested before root is dropped)
+# 5. backup token for /opt/openbao/backup.sh, written straight to the server
+# 6. root token revoked; you're logged in as tac on this Mac
+set -euo pipefail
+umask 077
+
+export BAO_ADDR=${BAO_ADDR:-https://fsn1-services.taile4ee61.ts.net:8200}
+export BAO_CACERT=${BAO_CACERT:-$HOME/.config/openbao/ca.crt}
+unset BAO_TOKEN
+HOST=fsn1-services
+USERNAME=tac
+KEYFILE=$HOME/openbao-keys.txt
+
+say() { print -r -- "==> $*"; }
+jget() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+
+root=""
+cleanup() {
+  [[ -f $KEYFILE ]] && { rm -f "$KEYFILE"; say "deleted $KEYFILE"; }
+  if [[ -n ${root:-} ]]; then
+    BAO_TOKEN=$root bao token revoke -self >/dev/null 2>&1 && say "root token revoked" \
+      || say "WARNING: could not revoke the root token"
+  fi
+  unset root k1 k2 k3 P P2 tok
+}
+trap cleanup EXIT
+
+say "OpenBao at $BAO_ADDR"
+st=$(bao status -format=json 2>/dev/null || true)
+[[ -n $st ]] || { say "cannot reach OpenBao"; exit 1; }
+[[ $(print -r -- $st | jget 'd["initialized"]') == False ]] || { say "already initialized; this script only sets up an empty OpenBao"; exit 1; }
+say "reachable and empty"
+
+# 1. init: keys to a private file, never to the terminal
+init=$(bao operator init -key-shares=5 -key-threshold=3 -format=json)
+root=$(print -r -- $init | jget 'd["root_token"]')
+print -r -- $init | python3 -c '
+import json, sys, datetime
+d = json.load(sys.stdin)
+out = ["OpenBao unseal keys - fsn1-services - created " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+       "Save ALL 5 in your password manager, then go back to the terminal.",
+       "Any 3 of them unseal OpenBao. This file is deleted when you continue.", ""]
+out += ["Unseal key %d: %s" % (i + 1, k) for i, k in enumerate(d["unseal_keys_b64"])]
+open(sys.argv[1], "w").write("\n".join(out) + "\n")' "$KEYFILE"
+k1=$(print -r -- $init | jget 'd["unseal_keys_b64"][0]')
+k2=$(print -r -- $init | jget 'd["unseal_keys_b64"][1]')
+k3=$(print -r -- $init | jget 'd["unseal_keys_b64"][2]')
+unset init
+chmod 600 "$KEYFILE"
+say "initialized; the 5 unseal keys are in $KEYFILE (opening it in TextEdit)"
+open -e "$KEYFILE"
+while true; do
+  read -r "ans?Type 'saved' once all 5 keys are in your password manager: "
+  [[ $ans == saved ]] && break
+done
+rm -f "$KEYFILE"
+say "key file deleted (close the TextEdit window without saving)"
+
+# 2. unseal
+for k in $k1 $k2 $k3; do bao operator unseal $k >/dev/null; done
+unset k k1 k2 k3
+for i in {1..30}; do
+  BAO_TOKEN=$root bao token lookup >/dev/null 2>&1 && break; sleep 1
+done
+say "unsealed and answering"
+
+# 3. storage and policies
+BAO_TOKEN=$root bao secrets enable -path=kv kv-v2 >/dev/null; say "kv/ enabled (kv-v2)"
+for p in admin snapshot; do
+  ssh -o BatchMode=yes $HOST cat /opt/openbao/policies/$p.hcl | BAO_TOKEN=$root bao policy write $p - >/dev/null
+  say "policy $p loaded"
+done
+
+# 4. tac login
+BAO_TOKEN=$root bao auth enable userpass >/dev/null; say "userpass enabled"
+while true; do
+  read -rs "P?New password for $USERNAME (hidden): "; print
+  read -rs "P2?Same password again: "; print
+  [[ -n $P && $P == "$P2" ]] && break
+  say "empty or not matching; try again"
+done
+unset P2
+print -rn -- "$P" | BAO_TOKEN=$root bao write auth/userpass/users/$USERNAME policies=admin password=- >/dev/null
+print -rn -- "$P" | bao login -no-store -token-only -method=userpass username=$USERNAME password=- >/dev/null 2>&1 \
+  || { say "test login as $USERNAME FAILED"; exit 1; }
+say "user $USERNAME created; test login OK"
+
+# 5. backup token, straight to the server
+tok=$(BAO_TOKEN=$root bao token create -orphan -policy=snapshot -period=768h -display-name=snapshot-cron -field=token)
+print -rn -- "$tok" | ssh -o BatchMode=yes $HOST 'umask 077; cat > /opt/openbao/backup/token'
+unset tok
+say "backup token installed on $HOST"
+
+# 6. log in as tac here; the trap revokes root on exit
+print -rn -- "$P" | bao login -no-print -method=userpass username=$USERNAME password=- >/dev/null
+unset P
+say "logged in as $USERNAME on this Mac (token in ~/.vault-token)"
+say "done"

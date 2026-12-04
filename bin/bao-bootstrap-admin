@@ -1,0 +1,91 @@
+#!/bin/zsh
+# Create (or reset) Tac's OpenBao admin login without printing any secret.
+#
+#   bin/bao-bootstrap-admin
+#
+# Asks for 3 unseal keys and a new password at hidden prompts. The OTP, the
+# generated root token and the password live only in shell variables and are
+# never printed, so this is safe to run in a terminal an agent can read.
+# The root token is revoked before the script exits, even on failure.
+set -euo pipefail
+
+export BAO_ADDR=${BAO_ADDR:-https://fsn1-services.taile4ee61.ts.net:8200}
+export BAO_CACERT=${BAO_CACERT:-$HOME/.config/openbao/ca.crt}
+USERNAME=${1:-tac}
+
+say() { print -r -- "==> $*"; }
+json() { python3 -c "import json,sys; print(json.load(sys.stdin)$1)"; }
+
+say "OpenBao at $BAO_ADDR"
+st=$(bao status -format=json 2>/dev/null || true)
+[[ -n $st ]] || { say "cannot reach OpenBao (tailnet down? wrong address?)"; exit 1; }
+[[ $(print -r -- $st | json '["sealed"]') == False ]] || { say "OpenBao is sealed; unseal it first"; exit 1; }
+say "reachable, unsealed"
+
+# Cancel any half-finished attempt from earlier tries.
+bao operator generate-root -cancel >/dev/null 2>&1 || true
+
+init=$(bao operator generate-root -init -format=json)
+nonce=$(print -r -- $init | json '["nonce"]')
+otp=$(print -r -- $init | json '["otp"]')
+unset init
+say "root generation started; need 3 unseal keys"
+
+root=""
+cleanup() {
+  if [[ -n ${root:-} ]]; then
+    BAO_TOKEN=$root bao token revoke -self >/dev/null 2>&1 && say "temporary root token revoked" \
+      || say "WARNING: could not revoke the temporary root token; revoke it by accessor"
+  fi
+  unset root otp nonce P P2
+}
+trap cleanup EXIT
+
+encoded=""
+for i in 1 2 3; do
+  read -rs "k?Unseal key $i of 3 (hidden): "; print
+  out=$(bao operator generate-root -nonce=$nonce -format=json $k 2>&1) || { unset k; say "key $i rejected: ${out:0:160}"; exit 1; }
+  unset k
+  progress=$(print -r -- $out | json '.get("progress")')
+  complete=$(print -r -- $out | json '.get("complete")')
+  say "accepted ($progress/3)"
+  if [[ $complete == True ]]; then encoded=$(print -r -- $out | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("encoded_token") or d.get("encoded_root_token") or "")'); break; fi
+done
+unset out
+[[ -n $encoded ]] || { say "root generation did not complete"; exit 1; }
+
+dec=$(bao operator generate-root -decode=$encoded -otp=$otp -format=json 2>&1)
+root=$(print -r -- $dec | python3 -c 'import json,sys
+raw=sys.stdin.read().strip()
+try: d=json.loads(raw); print(d.get("token") or d.get("root_token") or "")
+except Exception: print(raw if raw.startswith(("s.","hvs.","b.")) else "")')
+unset dec
+[[ -n $root ]] || { say "could not decode the root token"; exit 1; }
+unset encoded otp
+say "temporary root token obtained (not shown)"
+
+# Make sure userpass and the admin policy exist (idempotent).
+if ! BAO_TOKEN=$root bao auth list -format=json | python3 -c 'import json,sys; sys.exit(0 if "userpass/" in json.load(sys.stdin) else 1)'; then
+  BAO_TOKEN=$root bao auth enable userpass >/dev/null; say "enabled userpass"
+fi
+BAO_TOKEN=$root bao policy read admin >/dev/null 2>&1 || { say "admin policy missing; load /opt/openbao/policies/admin.hcl first"; exit 1; }
+
+while true; do
+  read -rs "P?New password for $USERNAME (hidden): "; print
+  read -rs "P2?Same password again: "; print
+  [[ -n $P && $P == "$P2" ]] && break
+  say "empty or not matching; try again"
+done
+unset P2
+print -rn -- "$P" | BAO_TOKEN=$root bao write auth/userpass/users/$USERNAME policies=admin password=- >/dev/null
+say "user $USERNAME written with policy admin"
+
+# Prove the password works before giving up root.
+print -rn -- "$P" | bao login -no-store -token-only -method=userpass username=$USERNAME password=- >/dev/null \
+  && say "test login as $USERNAME: OK" || { say "test login FAILED; root kept until exit, then revoked"; exit 1; }
+
+# Real login, stored in ~/.vault-token for the bao CLI on this Mac.
+print -rn -- "$P" | bao login -no-print -method=userpass username=$USERNAME password=- >/dev/null
+unset P
+say "logged in as $USERNAME (token stored in ~/.vault-token, not shown)"
+say "done"
