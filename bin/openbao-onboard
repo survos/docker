@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Report how an app's secrets map onto OpenBao, and optionally store the missing ones.
+
+    cd ~/sites/<app> && ~/sites/docker/bin/openbao-onboard            # report only
+    cd ~/sites/<app> && ~/sites/docker/bin/openbao-onboard --write    # store new + write .openbao.yaml
+
+Never prints a value: everything is compared by sha256 prefix.
+- local: .env.local as Symfony resolves it (references expanded)
+- prod:  the app's Dokku config, if the repo has a `dokku` remote
+- kv:    every field already in OpenBao's kv/ mount
+A secret already in OpenBao (same value anywhere under kv/) maps to that path. A new one
+goes to shared/<name> when another app's .env.local holds the same value, otherwise to
+apps/<app>/local or apps/<app>/prod. Production is the reference when local differs.
+"""
+import hashlib, json, os, re, subprocess, sys
+
+os.environ.setdefault("BAO_ADDR", "https://fsn1-services.taile4ee61.ts.net:8200")
+os.environ.setdefault("BAO_CACERT", os.path.expanduser("~/.config/openbao/ca.crt"))
+WRITE = "--write" in sys.argv
+APP = os.path.basename(os.getcwd())
+SECRETY = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASS|SALT|CREDENTIAL|_ID)$|API_|ACCESS")
+PER_ENV = re.compile(r"(URL|DSN|URI|HOST|ENDPOINT)$")   # never take production's value for these locally
+LOCAL_INFRA = re.compile(r"://([^/@]*@)?(127\.0\.0\.1|localhost|host\.docker\.internal)[:/]")
+URL_WITH_CREDS = re.compile(r"^[a-z0-9+.-]+://[^/@\s]+:[^/@\s]+@|[?&;](api_?key|token|secret|password|pass|key|salt|access_?key)=[^&\s]", re.I)
+SKIP = {"APP_ENV", "APP_DEBUG", "GIT_REV", "WEB_CONCURRENCY", "HEROKU_PHP_PLATFORM_REPOSITORIES",
+        "DATABASE_URL_PG18", "SYMFONY_TRUSTED_PROXIES"}
+
+
+def h(v): return hashlib.sha256(v.encode()).hexdigest()[:10]
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+SUFFIXES = ["_ACCESS_ID", "_ACCESS_SECRET", "_ACCESS_KEY", "_SECRET_KEY", "_ACCESS_TOKEN", "_API_KEY",
+            "_API_TOKEN", "_CLIENT_ID", "_CLIENT_SECRET", "_USER_ID", "_PASSWORD", "_SECRET", "_SALT",
+            "_TOKEN", "_KEY", "_ID", "_DSN", "_URL"]
+
+
+def family(name):
+    """IMGPROXY_KEY -> (imgproxy, key); LOC_JP2_S3_SECRET -> (loc-jp2-s3, secret)."""
+    for suf in SUFFIXES:
+        if name.endswith(suf) and len(name) > len(suf):
+            return name[: -len(suf)].lower().replace("_", "-"), suf[1:].lower()
+    return name.lower().replace("_", "-"), "value"
+
+
+def is_secret(name, value):
+    if name in SKIP or not value or LOCAL_INFRA.search(value):
+        return False
+    if PER_ENV.search(name):
+        return bool(URL_WITH_CREDS.search(value))
+    return bool(SECRETY.search(name)) or bool(URL_WITH_CREDS.search(value))
+
+
+# local .env.local, resolved by Symfony's Dotenv
+php = ('require "vendor/autoload.php"; $d=new Symfony\\Component\\Dotenv\\Dotenv(); '
+       '$e=$d->parse(file_get_contents(".env.local")); echo json_encode($e);')
+local = json.loads(run(["php", "-r", php]).stdout or "{}")
+
+# prod config from Dokku
+remote = run(["git", "remote", "get-url", "dokku"]).stdout.strip()
+dokku_app = remote.rsplit(":", 1)[-1] if remote else None
+prod = {}
+if dokku_app:
+    keys = run(["ssh", "-o", "BatchMode=yes", "fsn1", "config:keys", dokku_app]).stdout.split()
+    for k in keys:
+        prod[k] = run(["ssh", "-o", "BatchMode=yes", "fsn1", "config:get", dokku_app, k]).stdout.rstrip("\n")
+
+# everything already in OpenBao: hash -> "path#field"
+def kv_paths(prefix=""):
+    r = run(["bao", "kv", "list", "-mount=kv", "-format=json", prefix or "/"])
+    for item in json.loads(r.stdout or "[]"):
+        p = prefix + item
+        if item.endswith("/"):
+            yield from kv_paths(p)
+        else:
+            yield p
+in_kv = {}
+for p in kv_paths():
+    data = json.loads(run(["bao", "kv", "get", "-mount=kv", "-format=json", p]).stdout)["data"]["data"]
+    for f, v in data.items():
+        in_kv.setdefault(h(str(v)), f"{p}#{f}")
+
+# other apps' local values, from the audit inventory (names + hashes)
+inv = os.path.expanduser("~/.cache/openbao-pull/envinv.tsv")
+others = {}
+if os.path.exists(inv):
+    for line in open(inv):
+        a, k, hv, *_ = line.rstrip("\n").split("\t")
+        if a != APP and hv != "EMPTY":
+            others.setdefault(hv, set()).add(a)
+
+names = sorted({n for n, v in local.items() if is_secret(n, v)} | {n for n, v in prod.items() if is_secret(n, v)})
+plan, new = {"local": {}, "prod": {}}, {}
+print(f"{APP}: dokku app {dokku_app or '-'}")
+print(f"  {'NAME':30} {'local':10} {'prod':10} -> path")
+for n in names:
+    lv, pv = local.get(n), prod.get(n)
+    lh, ph = (h(lv) if lv else "-"), (h(pv) if pv else "-")
+    for env, val in (("local", lv), ("prod", pv)):
+        if not val or not is_secret(n, val):
+            continue
+        ref = val if env == "prod" or not pv or PER_ENV.search(n) or not is_secret(n, pv) else pv   # prod wins for keys
+        hv = h(ref)
+        if hv in in_kv:
+            target = in_kv[hv]
+        else:
+            fam, fld = family(n)
+            if hv in others:                                   # same value in another app: shared
+                target = f"shared/{fam}#{fld}"
+            elif pv and (ref == pv) and (not lv or h(lv) == h(pv) or not PER_ENV.search(n)):
+                target = f"apps/{APP}/core#{n.lower()}"        # one value for both environments
+            else:
+                target = f"apps/{APP}/{env}#{n.lower()}"
+            new[target] = ref
+            in_kv[hv] = target
+        plan[env][n] = target
+    note = "" if lh == ph or "-" in (lh, ph) else "  (local differs; using prod)"
+    print(f"  {n:30} {lh:10} {ph:10} -> {plan['local'].get(n) or plan['prod'].get(n)}{note}")
+print(f"  new entries for OpenBao: {', '.join(sorted(new)) or 'none'}")
+
+if WRITE:
+    by_path = {}
+    for target, v in new.items():
+        p, f = target.split("#")
+        by_path.setdefault(p, {})[f] = v
+    for p, fields in by_path.items():
+        existing = json.loads(run(["bao", "kv", "get", "-mount=kv", "-format=json", p]).stdout or '{"data":{"data":{}}}')["data"]["data"] if run(["bao", "kv", "get", "-mount=kv", p]).returncode == 0 else {}
+        existing.update(fields)
+        r = run(["bao", "kv", "put", "-mount=kv", p, "-"], input=json.dumps(existing))
+        if r.returncode:
+            sys.exit(f"failed writing kv/{p}: {r.stderr.strip().splitlines()[0]}")
+        run(["bao", "kv", "metadata", "put", "-mount=kv", f"-custom-metadata=source=onboard {APP}", p])
+        print(f"  stored kv/{p} ({', '.join(fields)})")
+    lines = [f"# Where {APP}'s secrets live in Survos's OpenBao (kv/ mount). Names and paths only.",
+             "# Without OpenBao, put your own values in .env.local as usual.",
+             "# With `bao login` done: ~/sites/docker/bin/secrets-pull writes the local set into .env.local."]
+    for env in ("local", "prod"):
+        if plan[env]:
+            lines.append(f"{env}:")
+            lines += [f"  {n}: {t}" for n, t in plan[env].items()]
+    open(".openbao.yaml", "w").write("\n".join(lines) + "\n")
+    print("  wrote .openbao.yaml")
