@@ -17,7 +17,10 @@ import hashlib, json, os, re, subprocess, sys
 os.environ.setdefault("BAO_ADDR", "https://fsn1-services.taile4ee61.ts.net:8200")
 os.environ.setdefault("BAO_CACERT", os.path.expanduser("~/.config/openbao/ca.crt"))
 WRITE = "--write" in sys.argv
-APP = os.path.basename(os.getcwd())
+PRIVATE = "--private" in sys.argv
+REL = os.path.relpath(os.getcwd(), os.path.expanduser("~"))
+APP = REL.replace("/", "-") if PRIVATE else os.path.basename(os.getcwd())
+MANIFEST = os.path.expanduser(f"~/sites/docker/openbao/{APP}.yaml") if PRIVATE else ".openbao.yaml"
 SECRETY = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASS|SALT|CREDENTIAL|_ID)$|API_|ACCESS")
 PER_ENV = re.compile(r"(URL|DSN|URI|HOST|ENDPOINT)$")   # never take production's value for these locally
 LOCAL_INFRA = re.compile(r"://([^/@]*@)?(127\.0\.0\.1|localhost|host\.docker\.internal)[:/]")
@@ -141,5 +144,6 @@ if WRITE:
         if plan[env]:
             lines.append(f"{env}:")
             lines += [f"  {n}: {t}" for n, t in plan[env].items()]
-    open(".openbao.yaml", "w").write("\n".join(lines) + "\n")
-    print("  wrote .openbao.yaml")
+    os.makedirs(os.path.dirname(os.path.abspath(MANIFEST)), exist_ok=True)
+    open(MANIFEST, "w").write("\n".join(lines) + "\n")
+    print(f"  wrote {MANIFEST}")
